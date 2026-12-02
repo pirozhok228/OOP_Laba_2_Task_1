@@ -1,10 +1,11 @@
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <cstdlib>
+#include <clocale>
 #include <cmath>
-#include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -15,7 +16,71 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include <clocale>
+
+class Logger {
+public:
+    enum class Level { Debug, Info, Warn, Error };
+
+    static Logger& instance() {
+        static Logger logger;
+        return logger;
+    }
+
+    void open(const std::string& path) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        file_.open(path, std::ios::app);
+        if (!file_) std::cerr << "Предупреждение: не удалось открыть лог-файл " << path << "\n";
+    }
+
+    void setLevel(Level level) { level_ = level; }
+
+    template <typename... Args>
+    void log(Level level, Args&&... args) {
+        if (level < level_) return;
+        std::ostringstream msg;
+        int expand[] = {0, ((void)(msg << args), 0)...};
+        (void)expand;
+
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t t = std::chrono::system_clock::to_time_t(now);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()).count() % 1000;
+
+        std::ostringstream line;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            line << std::put_time(std::localtime(&t), "%Y-%m-%d %H:%M:%S")
+                 << '.' << std::setfill('0') << std::setw(3) << ms
+                 << " [" << levelName(level) << "] [thread "
+                 << std::this_thread::get_id() << "] " << msg.str() << '\n';
+            std::cerr << line.str();
+            if (file_) { file_ << line.str(); file_.flush(); }
+        }
+    }
+
+    template <typename... A> void debug(A&&... a) { log(Level::Debug, std::forward<A>(a)...); }
+    template <typename... A> void info (A&&... a) { log(Level::Info,  std::forward<A>(a)...); }
+    template <typename... A> void warn (A&&... a) { log(Level::Warn,  std::forward<A>(a)...); }
+    template <typename... A> void error(A&&... a) { log(Level::Error, std::forward<A>(a)...); }
+
+private:
+    static const char* levelName(Level l) {
+        switch (l) {
+            case Level::Debug: return "DEBUG";
+            case Level::Info:  return "INFO ";
+            case Level::Warn:  return "WARN ";
+            default:           return "ERROR";
+        }
+    }
+    std::mutex mutex_;
+    std::ofstream file_;
+    Level level_ = Level::Debug;
+};
+
+#define LOG_DEBUG(...) Logger::instance().debug(__VA_ARGS__)
+#define LOG_INFO(...)  Logger::instance().info(__VA_ARGS__)
+#define LOG_WARN(...)  Logger::instance().warn(__VA_ARGS__)
+#define LOG_ERROR(...) Logger::instance().error(__VA_ARGS__)
 
 struct Note {
     int midi = 0;
@@ -32,7 +97,16 @@ struct Config {
     std::string output;
 };
 
+static const char* modeName(int mode) {
+    switch (mode) {
+        case 1: return "последовательно";
+        case 2: return "многопоточно, локальные буферы";
+        default: return "многопоточно, общий буфер + mutex";
+    }
+}
+
 std::vector<Note> loadNotes(const std::string& path) {
+    LOG_INFO("Чтение файла нот: ", path);
     std::ifstream in(path);
     if (!in) throw std::runtime_error("Не удалось открыть файл нот: " + path);
 
@@ -40,15 +114,22 @@ std::vector<Note> loadNotes(const std::string& path) {
     Note note;
     while (in >> note.midi >> note.startMs >> note.durationMs >> note.volume) {
         if (note.midi < 0 || note.midi > 127)
-            throw std::runtime_error("MIDI-номер должен быть от 0 до 127");
+            throw std::runtime_error("MIDI-номер должен быть от 0 до 127 (нота №" +
+                                     std::to_string(notes.size() + 1) + ")");
         if (note.volume < 0.0 || note.volume > 1.0)
-            throw std::runtime_error("Громкость должна быть в диапазоне от 0 до 1");
+            throw std::runtime_error("Громкость должна быть в диапазоне от 0 до 1 (нота №" +
+                                     std::to_string(notes.size() + 1) + ")");
         if (note.durationMs == 0)
-            throw std::runtime_error("Продолжительность ноты должна быть положительной");
+            throw std::runtime_error("Продолжительность ноты должна быть положительной (нота №" +
+                                     std::to_string(notes.size() + 1) + ")");
         notes.push_back(note);
+        LOG_DEBUG("Нота №", notes.size(), ": midi=", note.midi, " start=", note.startMs,
+                  " ms, duration=", note.durationMs, " ms, volume=", note.volume);
     }
-    if (!in.eof()) throw std::runtime_error("Ошибка чтения файла нот");
+    if (!in.eof()) throw std::runtime_error("Ошибка чтения файла нот (неверный формат после ноты №" +
+                                            std::to_string(notes.size()) + ")");
     if (notes.empty()) throw std::runtime_error("Файл не содержит нот");
+    LOG_INFO("Загружено нот: ", notes.size());
     return notes;
 }
 
@@ -79,6 +160,7 @@ void addNoteToBuffer(const Note& note, std::vector<std::int64_t>& buffer, int sa
 }
 
 void writeWav(const std::string& path, const std::vector<std::int16_t>& samples, int sampleRate) {
+    LOG_INFO("Запись WAV-файла: ", path, " (", samples.size(), " отсчётов)");
     std::ofstream out(path, std::ios::binary);
     if (!out) throw std::runtime_error("Не удалось создать WAV-файл: " + path);
 
@@ -106,6 +188,7 @@ void writeWav(const std::string& path, const std::vector<std::int16_t>& samples,
     out.write("data", 4); write32(dataSize);
     for (std::int16_t sample : samples) write16(static_cast<std::uint16_t>(sample));
     if (!out) throw std::runtime_error("Ошибка записи WAV-файла");
+    LOG_INFO("WAV-файл записан, размер данных: ", dataSize, " байт");
 }
 
 int main(int argc, char* argv[]) {
@@ -114,16 +197,24 @@ int main(int argc, char* argv[]) {
     try {
         if (argc != 6) {
             std::cout << "Использование: synthesizer <notes.txt> <output.wav> <sample_rate> <threads> <mode>\n"
-                      << "mode: 1 - последовательно, 2 - многопоточно без общей записи, 3 - многопоточно с mutex\n";
+                      << "mode: 1 - последовательно, 2 - многопоточно без общей записи, 3 - многопоточно с mutex\n"
+                      << "Лог дублируется в файл <output.wav>.log\n";
             return 1;
         }
 
         Config cfg;
         cfg.input = argv[1];
         cfg.output = argv[2];
+
+        Logger::instance().open("../../output.log");
+        LOG_INFO("===== Запуск синтезатора =====");
+
         cfg.sampleRate = std::stoi(argv[3]);
         cfg.threads = static_cast<unsigned>(std::stoul(argv[4]));
         cfg.mode = std::stoi(argv[5]);
+        LOG_INFO("Параметры: input=", cfg.input, ", output=", cfg.output,
+                 ", sampleRate=", cfg.sampleRate, ", threads=", cfg.threads,
+                 ", mode=", cfg.mode, " (", modeName(cfg.mode), ")");
         if (cfg.sampleRate <= 0 || cfg.threads == 0 || cfg.mode < 1 || cfg.mode > 3)
             throw std::runtime_error("Некорректные параметры запуска");
 
@@ -142,23 +233,63 @@ int main(int argc, char* argv[]) {
             sampleCount64 > (std::numeric_limits<std::uint32_t>::max() - 36) / 2)
             throw std::runtime_error("Композиция слишком большая для WAV-файла");
         const std::size_t sampleCount = static_cast<std::size_t>(sampleCount64);
+        LOG_INFO("Длительность композиции: ", durationMs, " ms, отсчётов: ", sampleCount);
 
         std::vector<std::int64_t> mixed(sampleCount, 0);
         const unsigned workerCount = std::min<unsigned>(cfg.threads, static_cast<unsigned>(notes.size()));
+        if (workerCount < cfg.threads)
+            LOG_WARN("Потоков запрошено ", cfg.threads, ", но нот только ", notes.size(),
+                     "; будет использовано ", workerCount);
+
+        const auto synthStart = std::chrono::steady_clock::now();
+        LOG_INFO("Начало синтеза (режим ", cfg.mode, ", потоков: ",
+                 cfg.mode == 1 ? 1u : workerCount, ")");
+
+        std::mutex errMutex;
+        std::exception_ptr firstError;
+        auto runWorker = [&](unsigned t, auto&& body) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::size_t processed = 0;
+            LOG_DEBUG("Поток ", t, " запущен");
+            try {
+                processed = body();
+            } catch (const std::exception& e) {
+                LOG_ERROR("Поток ", t, " завершился с ошибкой: ", e.what());
+                std::lock_guard<std::mutex> lock(errMutex);
+                if (!firstError) firstError = std::current_exception();
+                return;
+            }
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            LOG_INFO("Поток ", t, " завершён: нот обработано ", processed, ", время ", ms, " ms");
+        };
 
         if (cfg.mode == 1) {
-            for (const auto& note : notes) addNoteToBuffer(note, mixed, cfg.sampleRate);
+            std::size_t idx = 0;
+            for (const auto& note : notes) {
+                addNoteToBuffer(note, mixed, cfg.sampleRate);
+                LOG_DEBUG("Обработана нота ", ++idx, " из ", notes.size());
+            }
         } else if (cfg.mode == 2) {
+            LOG_DEBUG("Выделение локальных буферов: ", workerCount, " x ",
+                      sampleCount * sizeof(std::int64_t) / 1024, " КБ");
             std::vector<std::vector<std::int64_t>> local(workerCount,
                 std::vector<std::int64_t>(sampleCount, 0));
             std::vector<std::thread> workers;
             for (unsigned t = 0; t < workerCount; ++t) {
                 workers.emplace_back([&, t] {
-                    for (std::size_t i = t; i < notes.size(); i += workerCount)
-                        addNoteToBuffer(notes[i], local[t], cfg.sampleRate);
+                    runWorker(t, [&]() -> std::size_t {
+                        std::size_t cnt = 0;
+                        for (std::size_t i = t; i < notes.size(); i += workerCount, ++cnt)
+                            addNoteToBuffer(notes[i], local[t], cfg.sampleRate);
+                        return cnt;
+                    });
                 });
             }
             for (auto& worker : workers) worker.join();
+            if (firstError) std::rethrow_exception(firstError);
+
+            LOG_INFO("Слияние локальных буферов");
             for (unsigned t = 0; t < workerCount; ++t)
                 for (std::size_t i = 0; i < sampleCount; ++i)
                     mixed[i] += local[t][i];
@@ -167,33 +298,49 @@ int main(int argc, char* argv[]) {
             std::vector<std::thread> workers;
             for (unsigned t = 0; t < workerCount; ++t) {
                 workers.emplace_back([&, t] {
-                    for (std::size_t noteIndex = t; noteIndex < notes.size(); noteIndex += workerCount) {
-                        const Note& note = notes[noteIndex];
-                        const std::uint64_t start = msToSample(note.startMs, cfg.sampleRate);
-                        const std::uint64_t end = std::min<std::uint64_t>(
-                            msToSample(note.startMs + note.durationMs, cfg.sampleRate), mixed.size());
-                        for (std::uint64_t i = start; i < end; ++i) {
-                            const auto value = noteSample(note, i, start, cfg.sampleRate);
-                            std::lock_guard<std::mutex> lock(bufferMutex);
-                            mixed[static_cast<std::size_t>(i)] += value;
+                    runWorker(t, [&]() -> std::size_t {
+                        std::size_t cnt = 0;
+                        for (std::size_t noteIndex = t; noteIndex < notes.size();
+                             noteIndex += workerCount, ++cnt) {
+                            const Note& note = notes[noteIndex];
+                            const std::uint64_t start = msToSample(note.startMs, cfg.sampleRate);
+                            const std::uint64_t end = std::min<std::uint64_t>(
+                                msToSample(note.startMs + note.durationMs, cfg.sampleRate), mixed.size());
+                            for (std::uint64_t i = start; i < end; ++i) {
+                                const auto value = noteSample(note, i, start, cfg.sampleRate);
+                                std::lock_guard<std::mutex> lock(bufferMutex);
+                                mixed[static_cast<std::size_t>(i)] += value;
+                            }
                         }
-                    }
+                        return cnt;
+                    });
                 });
             }
             for (auto& worker : workers) worker.join();
+            if (firstError) std::rethrow_exception(firstError);
         }
 
+        const auto synthMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - synthStart).count();
+        LOG_INFO("Синтез завершён за ", synthMs, " ms");
+
         std::int64_t maxAmplitude = 0;
+        std::size_t clippedSamples = 0;
         std::vector<std::int16_t> pcm(sampleCount);
         for (std::size_t i = 0; i < sampleCount; ++i) {
             maxAmplitude = std::max(maxAmplitude, static_cast<std::int64_t>(
                 mixed[i] == std::numeric_limits<std::int64_t>::min()
                     ? std::numeric_limits<std::int64_t>::max() : std::llabs(mixed[i])));
             std::int64_t clipped = mixed[i];
-            if (clipped < -32768) clipped = -32768;
-            if (clipped > 32767) clipped = 32767;
+            if (clipped < -32768) { clipped = -32768; ++clippedSamples; }
+            else if (clipped > 32767) { clipped = 32767; ++clippedSamples; }
             pcm[i] = static_cast<std::int16_t>(clipped);
         }
+        if (clippedSamples > 0)
+            LOG_WARN("Клиппинг: ограничено отсчётов ", clippedSamples, " из ", sampleCount,
+                     ", максимальная амплитуда ", maxAmplitude);
+        else
+            LOG_INFO("Клиппинга нет, максимальная амплитуда ", maxAmplitude);
 
         writeWav(cfg.output, pcm, cfg.sampleRate);
         const auto programEnd = std::chrono::steady_clock::now();
@@ -210,9 +357,12 @@ int main(int argc, char* argv[]) {
         std::cout << "End: " << std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()) << "\n";
         std::cout << "File saved: " << cfg.output << "\n";
         std::cout << "Execution time: " << elapsed << " ms\n";
-        } catch (const std::exception& e) {
-            std::cerr << "Error: " << e.what() << "\n";
-    return 1;
-}
+
+        LOG_INFO("===== Завершено успешно, общее время ", elapsed, " ms =====");
+    } catch (const std::exception& e) {
+        LOG_ERROR("Критическая ошибка: ", e.what());
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
     return 0;
 }
